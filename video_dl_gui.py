@@ -3,14 +3,18 @@
 
 import ctypes
 import ctypes.wintypes
+import io
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
+import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
+from urllib.request import urlopen, Request
 
 import webview
 
@@ -46,6 +50,59 @@ def _get_downloads_folder():
         except Exception:
             pass
     return str(Path.home() / "Downloads")
+
+
+# ── ffmpeg auto-setup ───────────────────────────────────────────────
+
+FFMPEG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", str(Path.home())), "video_dl", "ffmpeg")
+FFMPEG_URL = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+
+def _find_ffmpeg():
+    """Tìm ffmpeg: cùng thư mục exe → AppData → PATH."""
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(sys.executable)
+    else:
+        exe_dir = os.path.dirname(os.path.abspath(__file__))
+    for d in [exe_dir, FFMPEG_DIR]:
+        ff = os.path.join(d, "ffmpeg.exe")
+        if os.path.isfile(ff):
+            return d
+    if shutil.which("ffmpeg"):
+        return os.path.dirname(shutil.which("ffmpeg"))
+    return None
+
+
+def _download_ffmpeg(on_progress=None):
+    """Tải ffmpeg từ yt-dlp builds, trả về thư mục chứa ffmpeg.exe."""
+    os.makedirs(FFMPEG_DIR, exist_ok=True)
+    if on_progress:
+        on_progress("Đang tải ffmpeg...")
+    req = Request(FFMPEG_URL, headers={"User-Agent": "video_dl/1.0"})
+    resp = urlopen(req, timeout=120)
+    data = resp.read()
+    if on_progress:
+        on_progress("Đang giải nén ffmpeg...")
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        for member in zf.namelist():
+            basename = os.path.basename(member)
+            if basename in ("ffmpeg.exe", "ffprobe.exe"):
+                target = os.path.join(FFMPEG_DIR, basename)
+                with zf.open(member) as src, open(target, "wb") as dst:
+                    dst.write(src.read())
+    if os.path.isfile(os.path.join(FFMPEG_DIR, "ffmpeg.exe")):
+        return FFMPEG_DIR
+    return None
+
+
+def _ensure_ffmpeg(on_progress=None):
+    """Đảm bảo ffmpeg có sẵn, tải nếu chưa có."""
+    loc = _find_ffmpeg()
+    if loc:
+        return loc
+    try:
+        return _download_ffmpeg(on_progress)
+    except Exception:
+        return None
 
 
 # ── yt-dlp import ───────────────────────────────────────────────────
@@ -95,12 +152,36 @@ class Api:
     def __init__(self):
         self._window = None
         self._downloading = False
+        self._ffmpeg_dir = None
 
     def set_window(self, window):
         self._window = window
 
     def get_downloads_folder(self):
         return _get_downloads_folder()
+
+    def check_ffmpeg(self):
+        loc = _find_ffmpeg()
+        if loc:
+            self._ffmpeg_dir = loc
+            return json.dumps({"ok": True, "path": loc})
+        return json.dumps({"ok": False})
+
+    def install_ffmpeg(self):
+        def _progress(msg):
+            js = f"window._onBackend({json.dumps({'event': 'log', 'msg': '[ffmpeg] ' + msg})})"
+            try:
+                self._window.evaluate_js(js)
+            except Exception:
+                pass
+        try:
+            loc = _download_ffmpeg(on_progress=_progress)
+            if loc:
+                self._ffmpeg_dir = loc
+                return json.dumps({"ok": True, "path": loc})
+        except Exception as e:
+            return json.dumps({"ok": False, "error": str(e)})
+        return json.dumps({"ok": False, "error": "Không tải được ffmpeg"})
 
     def paste_clipboard(self):
         try:
@@ -169,6 +250,7 @@ class Api:
                 spd = d.get("_speed_str", "").strip()
                 _emit("progress_detail", {"percent": pct, "speed": spd})
 
+        ffmpeg_loc = self._ffmpeg_dir or _find_ffmpeg()
         opts = {
             "outtmpl": f"{outdir}/%(uploader)s_%(id)s.%(ext)s",
             "restrictfilenames": True,
@@ -180,6 +262,8 @@ class Api:
             "quiet": True,
             "no_warnings": True,
         }
+        if ffmpeg_loc:
+            opts["ffmpeg_location"] = ffmpeg_loc
         if audio_only:
             opts["format"] = "bestaudio/best"
             opts["postprocessors"] = [{
@@ -553,10 +637,25 @@ const statusText = document.getElementById('statusText');
 const logBody = document.getElementById('logBody');
 const toast = document.getElementById('toast');
 
-// Init: get default downloads folder
+// Init
 window.addEventListener('pywebviewready', async () => {
   const folder = await pywebview.api.get_downloads_folder();
   dirInput.value = folder;
+  // Check ffmpeg
+  const ff = JSON.parse(await pywebview.api.check_ffmpeg());
+  if (!ff.ok) {
+    addLog('[ffmpeg] Không tìm thấy ffmpeg, đang tải tự động...', 'info');
+    setStatus('Đang tải ffmpeg...', 'downloading');
+    const result = JSON.parse(await pywebview.api.install_ffmpeg());
+    if (result.ok) {
+      addLog('[ffmpeg] Đã cài xong: ' + result.path, 'success');
+      setStatus('Sẵn sàng', 'idle');
+    } else {
+      addLog('[ffmpeg] Lỗi: ' + (result.error || 'Không tải được'), 'error');
+      addLog('[ffmpeg] Một số tính năng (MP3, merge) có thể không hoạt động', 'error');
+      setStatus('Sẵn sàng (thiếu ffmpeg)', 'idle');
+    }
+  }
 });
 
 function showToast(msg, duration = 2500) {
