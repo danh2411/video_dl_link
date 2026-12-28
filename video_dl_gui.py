@@ -76,10 +76,24 @@ def _download_ffmpeg(on_progress=None):
     """Tải ffmpeg từ yt-dlp builds, trả về thư mục chứa ffmpeg.exe."""
     os.makedirs(FFMPEG_DIR, exist_ok=True)
     if on_progress:
-        on_progress("Đang tải ffmpeg...")
+        on_progress("Đang tải ffmpeg (~200 MB, chỉ 1 lần)...")
     req = Request(FFMPEG_URL, headers={"User-Agent": "video_dl/1.0"})
-    resp = urlopen(req, timeout=120)
-    data = resp.read()
+    resp = urlopen(req, timeout=600)
+    total = int(resp.headers.get("Content-Length", 0))
+    chunks = []
+    downloaded = 0
+    while True:
+        chunk = resp.read(1024 * 256)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        downloaded += len(chunk)
+        if on_progress and total:
+            mb_done = downloaded / (1024 * 1024)
+            mb_total = total / (1024 * 1024)
+            pct = int(downloaded * 100 / total)
+            on_progress(f"Đang tải ffmpeg: {mb_done:.0f}/{mb_total:.0f} MB ({pct}%)")
+    data = b"".join(chunks)
     if on_progress:
         on_progress("Đang giải nén ffmpeg...")
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -745,13 +759,28 @@ async function startDownload(btn, e) {
 // Backend events
 window._onBackend = function(data) {
   switch (data.event) {
-    case 'log':
-      const type = data.msg.startsWith('[✓]') ? 'success'
-                 : data.msg.startsWith('[✗]') ? 'error'
-                 : data.msg.startsWith('[tuoitre]') || data.msg.startsWith('[yt-dlp]') ? 'info'
+    case 'log': {
+      const m = data.msg;
+      if (m.startsWith('[ffmpeg] Đang tải ffmpeg:')) {
+        const match = m.match(/(\\d+)\\/(\\d+) MB \\((\\d+)%\\)/);
+        if (match) {
+          setStatus(`Đang tải ffmpeg: ${match[1]}/${match[2]} MB`, 'downloading');
+          setProgress(parseInt(match[3]));
+        }
+        break;
+      }
+      if (m.startsWith('[ffmpeg] Đang giải nén')) {
+        setStatus('Đang giải nén ffmpeg...', 'downloading');
+        setProgress(100);
+        break;
+      }
+      const type = m.startsWith('[✓]') ? 'success'
+                 : m.startsWith('[✗]') ? 'error'
+                 : m.startsWith('[tuoitre]') || m.startsWith('[yt-dlp]') || m.startsWith('[ffmpeg]') ? 'info'
                  : '';
-      addLog(data.msg, type);
+      addLog(m, type);
       break;
+    }
     case 'progress':
       const pct = Math.round((data.done / data.total) * 100);
       setProgress(pct);
