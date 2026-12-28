@@ -225,7 +225,7 @@ class Api:
             return result[0]
         return ""
 
-    def start_download(self, urls_json, outdir, audio_only):
+    def start_download(self, urls_json, outdir, audio_only, cookie_browser=""):
         if self._downloading:
             return json.dumps({"error": "Đang tải..."})
         if YoutubeDL is None:
@@ -238,12 +238,12 @@ class Api:
         self._downloading = True
         threading.Thread(
             target=self._do_download,
-            args=(urls, outdir, audio_only),
+            args=(urls, outdir, audio_only, cookie_browser),
             daemon=True
         ).start()
         return json.dumps({"ok": True, "total": len(urls)})
 
-    def _do_download(self, urls, outdir, audio_only):
+    def _do_download(self, urls, outdir, audio_only, cookie_browser=""):
         total = len(urls)
         done = 0
         errors = 0
@@ -278,6 +278,8 @@ class Api:
         }
         if ffmpeg_loc:
             opts["ffmpeg_location"] = ffmpeg_loc
+        if cookie_browser:
+            opts["cookiesfrombrowser"] = (cookie_browser,)
         if audio_only:
             opts["format"] = "bestaudio/best"
             opts["postprocessors"] = [{
@@ -319,7 +321,11 @@ class Api:
                     ydl.download([nu])
                 _emit("log", {"msg": f"[✓] Tải xong: {nu}"})
             except Exception as e:
-                _emit("log", {"msg": f"[✗] Lỗi: {e}"})
+                err_msg = str(e)
+                if "Could not copy" in err_msg and "cookie" in err_msg.lower():
+                    _emit("log", {"msg": f"[✗] Trình duyệt đang mở — hãy tắt trình duyệt rồi thử lại"})
+                else:
+                    _emit("log", {"msg": f"[✗] Lỗi: {e}"})
                 errors += 1
             done += 1
             _emit("progress", {"done": done, "total": total})
@@ -615,9 +621,21 @@ body{display:flex;flex-direction:column}
     <button class="btn btn-browse" onclick="browseFolder()">...</button>
   </div>
 
-  <div class="checkbox-row">
-    <input type="checkbox" id="audioOnly">
-    <label for="audioOnly">Chỉ tải âm thanh (MP3)</label>
+  <div class="checkbox-row" style="gap:16px;flex-wrap:wrap">
+    <div style="display:flex;align-items:center;gap:8px">
+      <input type="checkbox" id="audioOnly">
+      <label for="audioOnly">Chỉ tải âm thanh (MP3)</label>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px">
+      <label for="cookieBrowser" style="font-size:13px;color:var(--text2);white-space:nowrap" title="Dùng cookie trình duyệt để tải video cần đăng nhập (FB Stories, v.v.). Tắt trình duyệt trước khi dùng.">Cookie:</label>
+      <select id="cookieBrowser" style="padding:4px 8px;background:var(--surface);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;outline:none;cursor:pointer" title="Tắt trình duyệt trước khi dùng">
+        <option value="">Không dùng</option>
+        <option value="chrome">Chrome</option>
+        <option value="edge">Edge</option>
+        <option value="firefox">Firefox</option>
+        <option value="brave">Brave</option>
+      </select>
+    </div>
   </div>
 
   <button class="btn-download" id="btnDownload" onclick="startDownload(this, event)">
@@ -745,7 +763,8 @@ async function startDownload(btn, e) {
   const result = await pywebview.api.start_download(
     JSON.stringify(urls),
     dirInput.value,
-    document.getElementById('audioOnly').checked
+    document.getElementById('audioOnly').checked,
+    document.getElementById('cookieBrowser').value
   );
   const data = JSON.parse(result);
   if (data.error) {
