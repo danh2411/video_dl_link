@@ -1,0 +1,46 @@
+# Push tag dạng v1.2.3 → build video_dl_gui.exe và đăng lên GitHub Releases
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build exe
+        run: pyinstaller --onefile --noconsole --name video_dl_gui video_dl_gui.py
+
+      - name: Smoke test
+        run: |
+          $p = Start-Process dist\video_dl_gui.exe -PassThru
+          Start-Sleep 15
+          if ($p.HasExited) { throw "exe exited early with code $($p.ExitCode)" }
+          $titles = (Get-Process video_dl_gui).MainWindowTitle
+          "Window titles: $titles"
+          if ("$titles" -match "Unhandled exception|Error") { throw "exe failed to start" }
+          Get-Process video_dl_gui | Stop-Process -Force
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # checkout không giữ nội dung của annotated tag, nên lấy lại
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          gh release create "$GITHUB_REF_NAME" dist/video_dl_gui.exe \
+            --verify-tag --title "Video Downloader $GITHUB_REF_NAME" --notes-from-tag
