@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -160,6 +161,89 @@ def _extract_tuoitre(url):
     return None
 
 
+# ── Clipboard ───────────────────────────────────────────────────────
+
+def _read_clipboard_text():
+    """Đọc text từ clipboard Windows."""
+    # Khai báo kiểu rõ ràng: mặc định ctypes cắt handle 64-bit còn 32-bit.
+    user32 = ctypes.WinDLL("user32")
+    kernel32 = ctypes.WinDLL("kernel32")
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+
+    CF_UNICODETEXT = 13
+    # Ứng dụng khác có thể đang giữ clipboard trong chốc lát
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        return ""
+    try:
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+# ── Chạy yt-dlp ─────────────────────────────────────────────────────
+
+class _ErrorLogger:
+    """Giữ lại thông báo lỗi mà yt-dlp bỏ qua khi bật ignoreerrors."""
+
+    def __init__(self):
+        self.errors = []
+
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(msg))
+        self.errors.append(msg.removeprefix("ERROR: ").strip())
+
+
+def _run_ydl(url, opts, outdir):
+    """Tải một link vào outdir, raise RuntimeError nếu yt-dlp báo lỗi."""
+    logger = _ErrorLogger()
+    run_opts = {**opts, "logger": logger, "paths": {"home": outdir}}
+    with YoutubeDL(run_opts) as ydl:
+        retcode = ydl.download([url])
+    if retcode:
+        raise RuntimeError("; ".join(logger.errors) or "yt-dlp không tải được link này")
+
+
+def _run_ydl_audio(url, opts, outdir):
+    """Tải và chuyển MP3 trong thư mục tạm rồi mới đưa vào outdir.
+
+    Nếu làm thẳng trong outdir, yt-dlp sẽ dùng lại video trùng tên đã tải
+    trước đó làm nguồn rồi xóa nó sau khi chuyển đổi.
+    """
+    os.makedirs(outdir, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".video_dl_", dir=outdir) as tmp:
+        try:
+            _run_ydl(url, opts, tmp)
+        finally:
+            # Playlist lỗi một phần vẫn giữ các bài đã xong
+            for name in os.listdir(tmp):
+                if name.endswith(".mp3"):
+                    os.replace(os.path.join(tmp, name), os.path.join(outdir, name))
+
+
 # ── PyWebView API ───────────────────────────────────────────────────
 
 class Api:
@@ -199,22 +283,9 @@ class Api:
 
     def paste_clipboard(self):
         try:
-            import ctypes
-            ctypes.windll.user32.OpenClipboard(0)
-            CF_UNICODETEXT = 13
-            handle = ctypes.windll.user32.GetClipboardData(CF_UNICODETEXT)
-            if handle:
-                ctypes.cdll.msvcrt.wcslen.argtypes = [ctypes.c_void_p]
-                ctypes.cdll.msvcrt.wcslen.restype = ctypes.c_size_t
-                length = ctypes.cdll.msvcrt.wcslen(handle)
-                buf = ctypes.create_unicode_buffer(length + 1)
-                ctypes.cdll.msvcrt.wcscpy(buf, handle)
-                ctypes.windll.user32.CloseClipboard()
-                return buf.value
-            ctypes.windll.user32.CloseClipboard()
+            return _read_clipboard_text()
         except Exception:
-            pass
-        return ""
+            return ""
 
     def browse_folder(self, initial_dir):
         result = self._window.create_file_dialog(
@@ -266,7 +337,7 @@ class Api:
 
         ffmpeg_loc = self._ffmpeg_dir or _find_ffmpeg()
         opts = {
-            "outtmpl": f"{outdir}/%(uploader)s_%(id)s.%(ext)s",
+            "outtmpl": "%(uploader)s_%(id)s.%(ext)s",
             "restrictfilenames": True,
             "concurrent_fragment_downloads": 4,
             "retries": 5,
@@ -288,8 +359,10 @@ class Api:
                 "preferredquality": "192",
             }]
         else:
-            opts["format"] = "mp4/bestvideo*+bestaudio/best"
+            opts["format"] = "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
             opts["merge_output_format"] = "mp4"
+
+        run = _run_ydl_audio if audio_only else _run_ydl
 
         # Tuổi Trẻ URLs
         for idx, tu in tuoitre:
@@ -300,12 +373,10 @@ class Api:
                     _emit("log", {"msg": f"[tuoitre] → {mp4}"})
                     tt_opts = dict(opts)
                     tt_opts["http_headers"] = {"Referer": "https://tuoitre.vn/"}
-                    with YoutubeDL(tt_opts) as ydl:
-                        ydl.download([mp4])
+                    run(mp4, tt_opts, outdir)
                     _emit("log", {"msg": f"[✓] Tải xong: {tu}"})
                 else:
-                    with YoutubeDL(opts) as ydl:
-                        ydl.download([tu])
+                    run(tu, opts, outdir)
                     _emit("log", {"msg": f"[✓] Tải xong: {tu}"})
             except Exception as e:
                 _emit("log", {"msg": f"[✗] Lỗi: {e}"})
@@ -317,8 +388,7 @@ class Api:
         for idx, nu in normal:
             _emit("log", {"msg": f"[yt-dlp] Đang tải: {nu}"})
             try:
-                with YoutubeDL(opts) as ydl:
-                    ydl.download([nu])
+                run(nu, opts, outdir)
                 _emit("log", {"msg": f"[✓] Tải xong: {nu}"})
             except Exception as e:
                 err_msg = str(e)
@@ -810,12 +880,13 @@ window._onBackend = function(data) {
       break;
     case 'done':
       setProgress(100);
+      const ok = data.total - data.errors;
       const msg = data.errors
-        ? `Hoàn tất ${data.total} video (${data.errors} lỗi)`
-        : `Hoàn tất ${data.total} video!`;
-      setStatus(msg, 'idle');
+        ? `Tải được ${ok}/${data.total} link (${data.errors} lỗi)`
+        : `Hoàn tất ${data.total} link!`;
+      setStatus(msg, data.errors ? 'error' : 'idle');
       addLog('', '');
-      addLog(`═══ Xong! Đã tải ${data.total} video. ═══`, 'success');
+      addLog(`═══ ${msg} ═══`, data.errors ? 'error' : 'success');
       btnDownload.disabled = false;
       btnDownload.textContent = 'Tải video';
       showToast(msg);
