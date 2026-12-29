@@ -22,9 +22,17 @@
 - Tùy chọn chỉ tải âm thanh (MP3)
 - Đóng gói thành file `.exe` portable
 
+## Tải về
+
+**[⬇ Tải video_dl_gui.exe](https://github.com/danh2411/video_dl_link/releases/latest/download/video_dl_gui.exe)** (bản mới nhất, không cần cài đặt)
+
+Các phiên bản khác và nội dung thay đổi: [trang Releases](https://github.com/danh2411/video_dl_link/releases).
+
+> File chưa được ký số nên Windows SmartScreen có thể hiện cảnh báo khi mở lần đầu.
+
 ## Sử dụng
 
-1. Mở **video_dl_gui.exe**
+1. Tải và mở **video_dl_gui.exe**
 2. **Dán link** video vào ô text (mỗi dòng 1 link)
 3. Chọn thư mục lưu (mặc định: Downloads)
 4. Nhấn **Tải video**
